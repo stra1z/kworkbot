@@ -1,0 +1,56 @@
+name: Kwork Monitor
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kwork-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Playwright Chromium
+        run: playwright install --with-deps chromium
+
+      - name: Run Kwork bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          KWORK_URL: ${{ vars.KWORK_URL }}
+          MIN_PRICE: ${{ vars.MIN_PRICE }}
+          MIN_HIRE_RATE: ${{ vars.MIN_HIRE_RATE }}
+          MIN_SCORE: ${{ vars.MIN_SCORE }}
+        run: python -u bot.py
+
+      - name: Commit updated seen_projects.json
+        run: |
+          if [ -n "$(git status --porcelain seen_projects.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add seen_projects.json
+            git commit -m "chore: update seen_projects.json [skip ci]"
+            git push
+          else
+            echo "No changes to seen_projects.json"
+          fi
