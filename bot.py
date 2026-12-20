@@ -18,7 +18,7 @@ CHAT_ID = os.getenv("CHAT_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 KWORK_URL = (os.getenv("KWORK_URL") or "https://kwork.ru/projects?c=11").strip()
 MIN_PRICE = int(os.getenv("MIN_PRICE") or "1000")
-MIN_HIRE_RATE = int(os.getenv("MIN_HIRE_RATE") or "65")
+MIN_HIRE_RATE = int(os.getenv("MIN_HIRE_RATE") or "60")
 MIN_SCORE = int(os.getenv("MIN_SCORE") or "7")
 
 SEEN_FILE = Path("seen_projects.json")
