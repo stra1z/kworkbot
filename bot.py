@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+import zlib
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
@@ -92,13 +93,16 @@ class Store:
 
     def read(self):
         if self.path.exists():
-            return json.loads(self.cipher.decrypt(self.path.read_bytes()))
+            data = self.cipher.decrypt(self.path.read_bytes())
+            # Support initial uncompressed checkpoints.
+            return json.loads(data if data.startswith(b"{") else zlib.decompress(data))
         old = json.loads(Path("seen_projects.json").read_text(encoding="utf-8"))
         return dict(last=0, items={str(k): {"status": "legacy"} for k in old}, cooldown={})
 
     def save(self, state):
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_bytes(self.cipher.encrypt(json.dumps(state, ensure_ascii=False).encode()))
+        encoded = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode()
+        tmp.write_bytes(self.cipher.encrypt(zlib.compress(encoded)))
         tmp.replace(self.path)
         if self.repo:
             def git(*args):
@@ -145,9 +149,12 @@ def post(service, url, payload, headers=None):
             print(service, "HTTP", r.status_code)
             delays = [retry_after(r.headers.get("Retry-After")),
                       retry_after((data.get("parameters") or {}).get("retry_after"))]
-            for detail in (data.get("error") or {}).get("details", []) if service == "gemini" else []:
+            error = data.get("error")
+            for detail in error.get("details", []) if isinstance(error, dict) else []:
                 if isinstance(detail, dict):
-                    delays.append(retry_after(str(detail.get("retryDelay", "")).rstrip("s")))
+                    delay = str(detail.get("retryDelay", "")).rstrip("s")
+                    if re.fullmatch(r"\d+(?:\.\d+)?", delay):
+                        delays.append(int(float(delay)) + 1)
             raise Retry(max(delays))
         return data
     except requests.RequestException:
@@ -188,9 +195,14 @@ def validate(raw, ids):
     return valid
 
 
+def make_prompt(batch):
+    return PROMPT + json.dumps([
+        dict(id=p["id"], title=p["title"][:250], price=p["price"],
+             description=p["description"][:2200]) for p in batch], ensure_ascii=False)
+
+
 def evaluate(batch):
-    prompt = PROMPT + json.dumps([dict(id=p["id"], title=p["title"][:250],
-        price=p["price"], description=p["description"][:2200]) for p in batch], ensure_ascii=False)
+    prompt = make_prompt(batch)
     response = post("gemini",
         f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
         {"contents": [{"parts": [{"text": prompt}]}],
@@ -202,6 +214,44 @@ def evaluate(batch):
     except (IndexError, ValueError, KeyError, TypeError):
         print("Некорректный ответ Gemini")
         raise Retry() from None
+
+
+def groq(batch):
+    response = post("groq", "https://api.groq.com/openai/v1/chat/completions",
+                    {"model": "openai/gpt-oss-20b", "response_format": {"type": "json_object"},
+                     "messages": [{"role": "user", "content": make_prompt(batch)}]},
+                    {"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]})
+    try:
+        return validate(response["choices"][0]["message"]["content"], {p["id"] for p in batch})
+    except (IndexError, ValueError, KeyError, TypeError):
+        raise Retry() from None
+
+
+def assess(state, batch):
+    now = time.time()
+    cooldown = state["cooldown"]
+    calls = [t for t in state.get("calls", []) if now - t < 86400]
+    state["calls"] = calls
+    if len(calls) >= 500:
+        cooldown["gemini"] = max(cooldown.get("gemini", 0), calls[0] + 86400)
+    if cooldown.get("gemini", 0) <= now:
+        calls.append(now)
+        cooldown["gemini"] = now + 5
+        try:
+            return evaluate(batch)
+        except Retry as error:
+            cooldown["gemini"] = time.time() + max(60, error.delay) + 1
+            if not os.getenv("GROQ_API_KEY"):
+                raise
+    if os.getenv("GROQ_API_KEY") and cooldown.get("groq", 0) <= time.time():
+        print("Резервная оценка Groq")
+        cooldown["groq"] = time.time() + 5
+        try:
+            return groq(batch)
+        except Retry as error:
+            cooldown["groq"] = time.time() + max(60, error.delay) + 1
+            raise
+    return None
 
 
 def send(p, item):
@@ -277,6 +327,8 @@ def poll(store):
     pending = ready("pending")
     for offset in range(0, len(pending), 3):
         wait = state["cooldown"].get("gemini", 0) - time.time()
+        if wait > 6 and os.getenv("GROQ_API_KEY"):
+            wait = state["cooldown"].get("groq", 0) - time.time()
         if wait > 6:
             break
         time.sleep(max(0, wait))
@@ -284,11 +336,13 @@ def poll(store):
                 if eligible(projects[k], items[k], int(time.time()))]
         if not keys:
             continue
-        state["cooldown"]["gemini"] = time.time() + 5
         try:
-            results = evaluate([projects[k] for k in keys])
+            results = assess(state, [projects[k] for k in keys])
+            if results is None:
+                store.save(state)
+                break
         except Retry as error:
-            defer(state, keys, "gemini", error)
+            defer(state, keys, "groq" if os.getenv("GROQ_API_KEY") else "gemini", error)
             store.save(state)
             failures = True
             break
